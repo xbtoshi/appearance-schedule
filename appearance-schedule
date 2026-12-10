@@ -1,0 +1,245 @@
+#!/bin/bash
+# Clock-based Light/Dark. Auto appearance stays off so the solar helper cannot override the range.
+set -euo pipefail
+
+CONFIG_DIR="${HOME}/.config/appearance-schedule"
+CONFIG="${CONFIG_DIR}/config"
+LABEL="com.anton.appearance-schedule"
+PLIST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
+
+usage() {
+  cat <<'EOF'
+usage: appearance-schedule 19:00 07:00
+       appearance-schedule status
+       appearance-schedule apply [--dry-run]
+       appearance-schedule install
+
+The first time is when Dark starts. The second is when Light starts.
+A range that crosses midnight stays dark overnight, for example 19:00 to 07:00.
+Times are local, 24-hour HH:MM.
+
+The range is stored in ~/.config/appearance-schedule/config.
+The agent checks about once a minute, at login, and when that file changes.
+EOF
+}
+
+valid_time() {
+  [[ "${1:-}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]
+}
+
+minutes() {
+  local h m
+  h=$((10#${1%%:*}))
+  m=$((10#${1##*:}))
+  echo $((h * 60 + m))
+}
+
+read_config() {
+  DARK_AT=""
+  LIGHT_AT=""
+  [[ -f "$CONFIG" ]] || return 1
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" ]] && continue
+    set -- $line
+    case "$1" in
+      dark) DARK_AT="${2:-}" ;;
+      light) LIGHT_AT="${2:-}" ;;
+    esac
+  done < "$CONFIG"
+  valid_time "$DARK_AT" && valid_time "$LIGHT_AT" || return 1
+  [[ "$DARK_AT" != "$LIGHT_AT" ]]
+}
+
+want_dark() {
+  local now d l
+  now=$(minutes "$1")
+  d=$(minutes "$DARK_AT")
+  l=$(minutes "$LIGHT_AT")
+  if (( d < l )); then
+    (( now >= d && now < l ))
+  else
+    (( now >= d || now < l ))
+  fi
+}
+
+current_is_dark() {
+  local style
+  style=$(defaults read -g AppleInterfaceStyle 2>/dev/null || true)
+  [[ "$style" == "Dark" ]]
+}
+
+auto_is_on() {
+  local v
+  v=$(defaults read -g AppleInterfaceStyleSwitchesAutomatically 2>/dev/null || echo 0)
+  [[ "$v" == "1" || "$v" == "true" ]]
+}
+
+apply_mode() {
+  local dark="$1"
+  # osascript can turn automatic switching back on, so clear that flag after it.
+  defaults write -g AppleInterfaceStyleSwitchesAutomatically -bool false
+  if [[ "$dark" == 1 ]]; then
+    defaults write -g AppleInterfaceStyle -string Dark
+    osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' >/dev/null \
+      || echo "appearance-schedule: System Events did not apply Dark" >&2
+  else
+    defaults delete -g AppleInterfaceStyle 2>/dev/null || true
+    osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' >/dev/null \
+      || echo "appearance-schedule: System Events did not apply Light" >&2
+  fi
+  defaults write -g AppleInterfaceStyleSwitchesAutomatically -bool false
+}
+
+cmd_apply() {
+  local dry="" now want=0 cur=0
+  [[ "${1:-}" == "--dry-run" ]] && dry=1
+  if ! read_config; then
+    if [[ -n "$dry" ]]; then
+      echo "no schedule"
+    fi
+    return 0
+  fi
+  now="${APPEARANCE_SCHEDULE_NOW:-$(date +%H:%M)}"
+  if want_dark "$now"; then
+    want=1
+  fi
+  if [[ -n "$dry" ]]; then
+    if (( want == 1 )); then echo dark; else echo light; fi
+    return 0
+  fi
+  if current_is_dark; then
+    cur=1
+  fi
+  if (( want == cur )) && ! auto_is_on; then
+    return 0
+  fi
+  apply_mode "$want"
+  if (( want == 1 )); then
+    echo "$(date '+%Y-%m-%d %H:%M') dark"
+  else
+    echo "$(date '+%Y-%m-%d %H:%M') light"
+  fi
+}
+
+write_plist() {
+  local bin
+  bin="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  mkdir -p "${HOME}/Library/LaunchAgents" "$CONFIG_DIR"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${bin}</string>
+    <string>apply</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>WatchPaths</key>
+  <array>
+    <string>${CONFIG}</string>
+  </array>
+</dict>
+</plist>
+EOF
+}
+
+cmd_install() {
+  local uid domain
+  write_plist
+  uid="$(id -u)"
+  domain="gui/${uid}"
+  launchctl bootout "${domain}/${LABEL}" 2>/dev/null || true
+  launchctl bootstrap "$domain" "$PLIST"
+  launchctl enable "${domain}/${LABEL}" 2>/dev/null || true
+  echo "agent loaded"
+}
+
+cmd_set() {
+  local dark="$1" light="$2"
+  valid_time "$dark" && valid_time "$light" || {
+    echo "times must be HH:MM" >&2
+    exit 1
+  }
+  [[ "$dark" != "$light" ]] || {
+    echo "dark and light times must differ" >&2
+    exit 1
+  }
+  mkdir -p "$CONFIG_DIR"
+  cat > "$CONFIG" <<EOF
+# Dark starts at the first time, Light at the second. Local time.
+dark ${dark}
+light ${light}
+EOF
+  cmd_apply
+  echo "dark ${dark}"
+  echo "light ${light}"
+}
+
+cmd_status() {
+  local now
+  if read_config; then
+    echo "dark ${DARK_AT}"
+    echo "light ${LIGHT_AT}"
+    now="$(date +%H:%M)"
+    if want_dark "$now"; then
+      echo "scheduled dark"
+    else
+      echo "scheduled light"
+    fi
+  else
+    echo "no schedule"
+  fi
+  if current_is_dark; then
+    echo "appearance dark"
+  else
+    echo "appearance light"
+  fi
+  if auto_is_on; then
+    echo "auto on"
+  else
+    echo "auto off"
+  fi
+  if launchctl print "gui/$(id -u)/${LABEL}" >/dev/null 2>&1; then
+    echo "agent loaded"
+  else
+    echo "agent not loaded"
+  fi
+}
+
+main() {
+  case "${1:-}" in
+    "" | -h | --help | help)
+      usage
+      ;;
+    status)
+      cmd_status
+      ;;
+    apply)
+      cmd_apply "${2:-}"
+      ;;
+    install)
+      cmd_install
+      ;;
+    *)
+      if valid_time "${1:-}" && valid_time "${2:-}" && [[ -z "${3:-}" ]]; then
+        cmd_set "$1" "$2"
+      else
+        usage >&2
+        exit 1
+      fi
+      ;;
+  esac
+}
+
+main "$@"

@@ -8,7 +8,7 @@ Clock-based Light and Dark for macOS. System Settings only offers Light, Dark, a
 ./appearance-schedule install
 ```
 
-That loads `~/Library/LaunchAgents/com.anton.appearance-schedule.plist`. The agent runs at login, about once a minute, and when the config file changes. It has no menu-bar icon.
+That loads `~/Library/LaunchAgents/cyber.satoshi.xxx.plist`. The agent runs at login, about once a minute, and when the config file changes. It has no menu-bar icon.
 
 ## Set the range
 

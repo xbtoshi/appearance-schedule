@@ -4,7 +4,7 @@ set -euo pipefail
 
 CONFIG_DIR="${HOME}/.config/appearance-schedule"
 CONFIG="${CONFIG_DIR}/config"
-LABEL="com.anton.appearance-schedule"
+LABEL="cyber.satoshi.xxx"
 PLIST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
 
 usage() {

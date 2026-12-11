@@ -66,10 +66,17 @@ want_dark() {
   fi
 }
 
-current_is_dark() {
-  local style
-  style=$(defaults read -g AppleInterfaceStyle 2>/dev/null || true)
-  [[ "$style" == "Dark" ]]
+# Prints 1 when the screen is dark and 0 when it is light. Fails when System Events
+# cannot be read. AppleInterfaceStyle does not track the screen on current macOS,
+# so a missing key must not count as light.
+screen_dark_flag() {
+  local mode
+  mode=$(osascript -e 'tell application "System Events" to tell appearance preferences to get dark mode' 2>/dev/null) || return 1
+  case "$mode" in
+    true) echo 1 ;;
+    false) echo 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 auto_is_on() {
@@ -79,23 +86,32 @@ auto_is_on() {
 }
 
 apply_mode() {
-  local dark="$1"
+  local dark="$1" mode
   # osascript can turn automatic switching back on, so clear that flag after it.
+  # Sync AppleInterfaceStyle only after the screen actually changes. Clearing it
+  # first left the key saying light while the screen stayed dark, and later runs
+  # then skipped the switch.
+  defaults write -g AppleInterfaceStyleSwitchesAutomatically -bool false
+  if [[ "$dark" == 1 ]]; then
+    mode=true
+  else
+    mode=false
+  fi
+  osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to ${mode}" >/dev/null \
+    || {
+      echo "appearance-schedule: System Events did not apply dark mode ${mode}" >&2
+      return 1
+    }
   defaults write -g AppleInterfaceStyleSwitchesAutomatically -bool false
   if [[ "$dark" == 1 ]]; then
     defaults write -g AppleInterfaceStyle -string Dark
-    osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' >/dev/null \
-      || echo "appearance-schedule: System Events did not apply Dark" >&2
   else
     defaults delete -g AppleInterfaceStyle 2>/dev/null || true
-    osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' >/dev/null \
-      || echo "appearance-schedule: System Events did not apply Light" >&2
   fi
-  defaults write -g AppleInterfaceStyleSwitchesAutomatically -bool false
 }
 
 cmd_apply() {
-  local dry="" now want=0 cur=0
+  local dry="" now want=0 cur=-1
   [[ "${1:-}" == "--dry-run" ]] && dry=1
   if ! read_config; then
     if [[ -n "$dry" ]]; then
@@ -111,13 +127,24 @@ cmd_apply() {
     if (( want == 1 )); then echo dark; else echo light; fi
     return 0
   fi
-  if current_is_dark; then
-    cur=1
+  if cur=$(screen_dark_flag); then
+    if (( want == cur )) && ! auto_is_on; then
+      return 0
+    fi
   fi
-  if (( want == cur )) && ! auto_is_on; then
-    return 0
+  apply_mode "$want" || return 1
+  if ! cur=$(screen_dark_flag); then
+    echo "appearance-schedule: could not read appearance" >&2
+    return 1
   fi
-  apply_mode "$want"
+  if (( cur != want )); then
+    if (( want == 1 )); then
+      echo "appearance-schedule: screen stayed light" >&2
+    else
+      echo "appearance-schedule: screen stayed dark" >&2
+    fi
+    return 1
+  fi
   if (( want == 1 )); then
     echo "$(date '+%Y-%m-%d %H:%M') dark"
   else
@@ -187,7 +214,7 @@ EOF
 }
 
 cmd_status() {
-  local now
+  local now cur
   if read_config; then
     echo "dark ${DARK_AT}"
     echo "light ${LIGHT_AT}"
@@ -200,10 +227,14 @@ cmd_status() {
   else
     echo "no schedule"
   fi
-  if current_is_dark; then
-    echo "appearance dark"
+  if cur=$(screen_dark_flag); then
+    if (( cur == 1 )); then
+      echo "appearance dark"
+    else
+      echo "appearance light"
+    fi
   else
-    echo "appearance light"
+    echo "appearance unknown"
   fi
   if auto_is_on; then
     echo "auto on"
